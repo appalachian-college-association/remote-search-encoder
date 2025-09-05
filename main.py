@@ -51,6 +51,33 @@ def setup_cloud_logging():
 # Initialize the logger
 logger = setup_cloud_logging()
 
+# Helpers
+def _normalize_host(netloc: str) -> str:
+    """
+    Normalize a network location/host for consistent comparisons:
+    - drop userinfo and port
+    - lower-case
+    - convert IDNs to punycode (idna)
+    - handle en-dashes and special characters properly
+    """
+    if not netloc:
+        return ""
+    # Drop userinfo if present
+    host = netloc.split("@")[-1]
+    # Drop port
+    host = host.split(":")[0]
+    try:
+        # Handle unicode characters properly (including en-dashes)
+        host = host.encode("idna").decode()
+    except (UnicodeError, UnicodeDecodeError):
+        # If idna fails, keep original but still normalize case
+        pass
+    return host.lower()
+
+# Conservative caps to avoid spending cycles on huge inputs
+MAX_REQUEST_URL_LEN = 4096
+MAX_ENCODED_URL_LEN = 8192
+
 # Configuration
 class Config:
     """Configuration management for URL Proxy service."""
@@ -59,34 +86,52 @@ class Config:
     IS_PRODUCTION = os.getenv('FLASK_ENV') == 'production'
     DEFAULT_HOSTS = {
         'search.ebscohost.com',
+        'research.ebsco.com',
         'www.proquest.com',
         'search.proquest.com',
         'link.gale.com',
-        'go.gale.com'
+        'go.gale.com',
+        'gateway.ovid.com'
     }
     
-    # use IS_PRODUCTION in the VALID_HOSTS definition
+    # Use IS_PRODUCTION in the VALID_HOSTS definition
     _env_hosts = os.getenv('VALID_HOSTS', '')
     VALID_HOSTS = set()
     if _env_hosts:
         for host in _env_hosts.split(','):
-            if host.strip():
-                if not (IS_PRODUCTION and 'localhost' in host):
-                    VALID_HOSTS.add(host.strip())
+            host_clean = host.strip()
+            if host_clean:
+                # Don't add localhost in production
+                if not (IS_PRODUCTION and 'localhost' in host_clean):
+                    VALID_HOSTS.add(_normalize_host(host_clean))
     else:
-        VALID_HOSTS = DEFAULT_HOSTS.copy()
+        VALID_HOSTS = {_normalize_host(h) for h in DEFAULT_HOSTS}
     
     # OpenAthens configuration with validation
     try:
-        OPENATHENS_PREFIXES = json.loads(os.getenv('OPENATHENS_PREFIXES', '{}'))
+        _oa_raw = json.loads(os.getenv('OPENATHENS_PREFIXES', '{}'))
+        # Normalize keys to exact host matches; accept only https prefixes
+        OPENATHENS_PREFIXES = {}
+        for k, v in _oa_raw.items():
+            nk = _normalize_host(k.strip())
+            if not nk:
+                logger.warning('Empty OpenAthens domain key ignored', extra={'original_key': k})
+                continue
+            if isinstance(v, str) and v.startswith("https://"):
+                OPENATHENS_PREFIXES[nk] = v
+            else:
+                logger.warning(
+                    'Ignoring non-https OpenAthens prefix',
+                    extra={'ref_domain': k, 'prefix': v}
+                )
+        
         if not OPENATHENS_PREFIXES:
             logger.warning(
-                'No OpenAthens prefixes configured - falling back to default prefix',
-                extra={
-                    'config_status': 'missing_prefixes',
-                    'fallback_prefix': 'https://go.openathens.net/redirector/OPEN-ATHENS-ID-1.edu' #replace OPEN-ATHENS-ID-1
-                }
+                'No OpenAthens prefixes configured; strict mode will reject requests',
+                extra={'config_status': 'missing_prefixes'}
             )
+        else:
+            logger.info(f'Loaded {len(OPENATHENS_PREFIXES)} OpenAthens prefixes')
     except json.JSONDecodeError as e:
         logger.error(
             'Failed to parse OPENATHENS_PREFIXES environment variable',
@@ -96,45 +141,52 @@ class Config:
             }
         )
         OPENATHENS_PREFIXES = {}
-
-    DEFAULT_OPENATHENS_PREFIX = 'https://go.openathens.net/redirector/OPEN-ATHENS-ID-1.edu' #replace OPEN-ATHENS-ID-1
-    
+  
     # Load valid referrers from environment variable
-    VALID_REFERRERS = set(ref.strip() for ref in os.getenv('VALID_REFERRER', '').split(',') if ref.strip())
+    _env_referrers = os.getenv('VALID_REFERRER', '')
+    VALID_REFERRERS = set()
+    if _env_referrers:
+        for ref in _env_referrers.split(','):
+            ref_clean = ref.strip()
+            if ref_clean:
+                VALID_REFERRERS.add(_normalize_host(ref_clean))
     
-    # Add proxy domain to valid hosts
+    # Add proxy domain to valid hosts if configured
     PROXY_DOMAIN = os.getenv('PROXY_DOMAIN', '').strip('/')
     if PROXY_DOMAIN:
-        VALID_HOSTS.add(PROXY_DOMAIN)
+        # Normalize to keep VALID_HOSTS comparisons consistent
+        VALID_HOSTS.add(_normalize_host(PROXY_DOMAIN))
 
     @classmethod
     def get_openathens_prefix(cls, referrer):
         """Get OpenAthens prefix for given referrer with enhanced logging"""
         if not referrer:
-            logger.info('No referrer provided - using default prefix')
-            return cls.DEFAULT_OPENATHENS_PREFIX
+            logger.info('No referrer provided - no OpenAthens prefix available')
+            return None
+        
+        # Exact host match after normalization
+        try:
+            ref_host = _normalize_host(urllib.parse.urlparse(referrer).netloc)
+        except Exception as e:
+            logger.warning(f'Failed to parse referrer URL: {e}', extra={'referrer': referrer})
+            ref_host = ""
+        if ref_host and ref_host in cls.OPENATHENS_PREFIXES:
+            prefix = cls.OPENATHENS_PREFIXES[ref_host]
+            logger.info(
+                'Found matching OpenAthens prefix',
+                extra={'referrer': referrer, 'prefix': prefix, 'ref_domain': ref_host}
+            )
+            return prefix
 
-        for ref_domain, prefix in cls.OPENATHENS_PREFIXES.items():
-            if ref_domain in referrer:
-                logger.info(
-                    'Found matching OpenAthens prefix',
-                    extra={
-                        'referrer': referrer,
-                        'prefix': prefix,
-                        'ref_domain': ref_domain
-                    }
-                )
-                return prefix
-
-        logger.info(
-            'No matching prefix found for referrer - using default',
+        logger.warning(
+            'No matching OpenAthens prefix found for referrer',
             extra={
                 'referrer': referrer,
-                'default_prefix': cls.DEFAULT_OPENATHENS_PREFIX,
+                'ref_host': ref_host,
                 'available_domains': list(cls.OPENATHENS_PREFIXES.keys())
             }
         )
-        return cls.DEFAULT_OPENATHENS_PREFIX
+        return None
 
 def safe_decode_url(url):
     """Safely decode a URL that may have multiple layers of encoding"""
@@ -149,13 +201,18 @@ def safe_decode_url(url):
     while prev_url != current_url and decode_count < max_decodes:
         prev_url = current_url
         try:
-            current_url = urllib.parse.unquote(prev_url)
+            # Try unquote_plus first (handles + as space), then regular unquote
+            try:
+                current_url = urllib.parse.unquote_plus(prev_url)
+            except Exception:
+                current_url = urllib.parse.unquote(prev_url)
             decode_count += 1
         except Exception as e:
             logger.error('URL decoding error', extra={
                 'error_type': type(e).__name__,
                 'url': url,
-                'decode_count': decode_count
+                'decode_count': decode_count,
+                'error_message': str(e)
             })
             break
     
@@ -180,7 +237,7 @@ def strip_proxy_url(url):
     original_url = url
     for pattern in patterns:
         if pattern in url:
-            parts = url.split(pattern)
+            parts = url.split(pattern, 1)  # Only split on first occurrence
             if len(parts) > 1:
                 logger.debug('Stripped proxy URL', extra={
                     'original_url': original_url,
@@ -194,9 +251,11 @@ def strip_proxy_url(url):
 def extract_url_from_request(request_url):
     """Extract and process the URL from the full request URL with enhanced error handling"""
     try:
+        if not request_url or len(request_url) > MAX_REQUEST_URL_LEN:
+            raise ValueError("Request too large or empty")
+
         # Log the raw request URL
         logger.debug('Processing raw request URL', extra={'raw_url': request_url})
-        
         parsed = urllib.parse.urlparse(request_url)
         raw_query = parsed.query
         
@@ -204,13 +263,19 @@ def extract_url_from_request(request_url):
         if url_start == -1:
             raise ValueError("No URL parameter found in request")
             
+        # Take everything after "url=" - this preserves the complete target URL     
         encoded_url = raw_query[url_start + 4:]
+        
+        # DO NOT look for '&' to truncate - the target URL legitimately contains '&'
+        # The proxy service only accepts one parameter: url=<complete_target_url>
+        
+        if len(encoded_url) > MAX_ENCODED_URL_LEN:
+            raise ValueError("Encoded URL parameter too large")
         decoded_url = safe_decode_url(encoded_url)
         
         logger.debug('URL extracted successfully', extra={
-            'raw_url': request_url,
-            'encoded_url': encoded_url,
-            'decoded_url': decoded_url
+            'encoded_url_length': len(encoded_url),
+            'decoded_url': decoded_url[:100] + '...' if len(decoded_url) > 100 else decoded_url
         })
         
         return decoded_url
@@ -218,7 +283,6 @@ def extract_url_from_request(request_url):
     except Exception as e:
         logger.error("URL extraction error", extra={
             'error_type': type(e).__name__,
-            'request_url': request_url,
             'error_message': str(e)
         })
         raise
@@ -231,18 +295,44 @@ def verify_request(url, referrer=None):
             return False
         
         parsed_url = urllib.parse.urlparse(url)
-        if parsed_url.netloc not in Config.VALID_HOSTS:
+        target_host = _normalize_host(parsed_url.netloc)
+
+        if target_host not in Config.VALID_HOSTS:
             logger.warning('Invalid host detected', extra={
-                'target_url': parsed_url.netloc,
+                'target_host': target_host,
                 'valid_hosts': list(Config.VALID_HOSTS)
             })
             return False
-            
-        if Config.VALID_REFERRERS and referrer:
-            if not any(ref in referrer for ref in Config.VALID_REFERRERS):
+
+        # Normalize referrer host if present
+        ref_host = ""
+        if referrer:
+            try:
+                ref_host = _normalize_host(urllib.parse.urlparse(referrer).netloc)
+            except Exception as e:
+                logger.warning(f'Failed to parse referrer: {e}', extra={'referrer': referrer})
+                ref_host = ""
+
+        # If referrers are configured, require an exact host match
+        if Config.VALID_REFERRERS:
+            if not ref_host or ref_host not in Config.VALID_REFERRERS:
                 logger.warning('Invalid referrer', extra={
                     'referrer': referrer,
+                    'ref_host': ref_host,
                     'valid_referrers': list(Config.VALID_REFERRERS)
+                })
+                return False
+
+        # Scheme policy:
+        # - Prefer https
+        # - Allow http ONLY if the referrer is trusted (Discovery) as requested
+        if parsed_url.scheme not in ("http", "https"):
+            logger.warning('Unsupported URL scheme', extra={'scheme': parsed_url.scheme})
+            return False
+        if parsed_url.scheme == "http" and Config.VALID_REFERRERS:
+            if not ref_host or ref_host not in Config.VALID_REFERRERS:
+                logger.warning('HTTP target blocked for untrusted referrer', extra={
+                    'referrer': referrer, 'target': url
                 })
                 return False
             
@@ -252,7 +342,8 @@ def verify_request(url, referrer=None):
         logger.error('Request verification error', extra={
             'error_type': type(e).__name__,
             'url': url,
-            'referrer': referrer
+            'referrer': referrer,
+            'error_message': str(e)
         })
         return False
 
@@ -261,19 +352,17 @@ def encode_url():
     try:
         start_time = time.time()
         
-        # Log incoming request
+        # Log incoming request (without sensitive data)
         logger.debug('Received encoding request', extra={
-            'original_url': request.url,
-            'referrer': request.referrer
+            'has_referrer': bool(request.referrer),
+            'query_params': list(request.args.keys())
         })
         
         referrer = request.referrer
         
         try:
             target_url = strip_proxy_url(extract_url_from_request(request.url))
-            logger.info('URL extracted', extra={
-                'original_url': target_url
-            })
+            logger.info('URL extracted successfully')
         except ValueError as e:
             logger.error('URL extraction failed', extra={
                 'error_type': type(e).__name__,
@@ -282,26 +371,31 @@ def encode_url():
             return jsonify({'error': str(e)}), 400
         
         if not verify_request(target_url, referrer):
-            logger.error('URL validation failed', extra={
-                'original_url': target_url,
-                'referrer': referrer
-            })
+            logger.error('URL validation failed')
             return jsonify({'error': 'Invalid request parameters'}), 403
 
         try:
-            # Log the URL at each stage of processing
+            # Encode the URL for OpenAthens
             encoded_url = urllib.parse.quote(target_url, safe='')
             openathens_prefix = Config.get_openathens_prefix(referrer)
+
+            # Fail closed if no prefix is configured for this referrer
+            if not openathens_prefix:
+                logger.error('Missing OpenAthens prefix for referrer')
+                return jsonify({'error': 'No OpenAthens prefix configured for this referrer'}), 400
+            
+            # Require https for prefixes (any other scheme is a server misconfiguration)
+            if not openathens_prefix.startswith("https://"):
+                logger.error('Invalid OpenAthens prefix scheme', extra={'prefix': openathens_prefix})
+                return jsonify({'error': 'Invalid OpenAthens prefix (must be https)'}), 500
+            
             final_url = f"{openathens_prefix}?url={encoded_url}"
             
             processing_time = time.time() - start_time
             logger.info('URL processing complete', extra={
                 'processing_time_ms': round(processing_time * 1000),
-                'original_url': target_url,
-                'encoded_url': encoded_url,
                 'openathens_prefix': openathens_prefix,
-                'final_url': final_url,
-                'referrer': referrer
+                'success': True
             })
             
             return redirect(final_url, code=302)
@@ -309,8 +403,7 @@ def encode_url():
         except Exception as e:
             logger.error('URL encoding error', extra={
                 'error_type': type(e).__name__,
-                'error_message': str(e),
-                'original_url': target_url
+                'error_message': str(e)
             })
             return jsonify({'error': str(e)}), 400
             
@@ -329,10 +422,10 @@ def health_check():
         'timestamp': datetime.utcnow().isoformat(),
         'environment': os.getenv('FLASK_ENV', 'production'),
         'config_status': {
-            'openathens_prefixes_configured': bool(Config.OPENATHENS_PREFIXES),
-            'valid_hosts': list(Config.VALID_HOSTS),
-            'valid_referrers': list(Config.VALID_REFERRERS),
-            'proxy_domain': Config.PROXY_DOMAIN
+            'openathens_prefixes_configured': len(Config.OPENATHENS_PREFIXES),
+            'valid_hosts_count': len(Config.VALID_HOSTS),
+            'valid_referrers_count': len(Config.VALID_REFERRERS),
+            'proxy_domain_configured': bool(Config.PROXY_DOMAIN)
         }
     }), 200
 
@@ -345,9 +438,9 @@ if __name__ == '__main__':
         'port': port,
         'debug_mode': debug_mode,
         'environment': os.getenv('FLASK_ENV', 'production'),
-        'openathens_prefixes_configured': bool(Config.OPENATHENS_PREFIXES),
-        'valid_hosts': list(Config.VALID_HOSTS),
-        'valid_referrers': list(Config.VALID_REFERRERS),
+        'openathens_prefixes_configured': len(Config.OPENATHENS_PREFIXES),
+        'valid_hosts_count': len(Config.VALID_HOSTS),
+        'valid_referrers_count': len(Config.VALID_REFERRERS),
         'proxy_domain': Config.PROXY_DOMAIN
     })
     

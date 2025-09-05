@@ -1,10 +1,12 @@
 # Core web framework
-flask==2.3.3
-werkzeug==2.3.7
+flask>=3.0.3,<3.2
+werkzeug>=3.0.6,<4.0.0
 
-# URL validation
-validators==0.20.0
 # Production WSGI server
-gunicorn==21.2.0
+gunicorn>=23.0.0,<24.0.0
+
 # Security packages
 python-dotenv==1.0.0
+
+# Testing
+pytest

@@ -1,9 +1,56 @@
-.env
-openathens_config.env
-*.bat
-*.yaml
-Dockerfile
-.dockerignore
-.gcloudignore
+# Python
 __pycache__/
-*.pyc.env  __pycache__/  *.pyc  .venv/ 
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+venv/
+.venv/
+ENV/
+env/
+
+# Environment files
+.env
+.env.*
+env-flags*
+
+# Testing
+tests/
+.pytest_cache/
+*.backup
+.coverage
+*.cover
+.hypothesis/
+token_test_results.json
+run-flask.bat
+requirements-test.txt
+
+# IDE
+.idea/
+.vscode/
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Cache and temp
+.cache/
+.mypy_cache/
+*.bak
+*.swp
+*.swo
+
+# Other exclusions
+.history/
+deploy-commands.sh
+.gcloudignore
+*.bat
+*.ps1
+*.yaml
+archived_main.py
+
