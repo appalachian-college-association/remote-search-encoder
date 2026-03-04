@@ -53,4 +53,5 @@ deploy-commands.sh
 *.ps1
 *.yaml
 archived_main.py
+archived_main_v2.py
 
